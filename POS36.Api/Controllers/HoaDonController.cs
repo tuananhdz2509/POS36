@@ -1,0 +1,659 @@
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using POS36.Api.Data;
+using POS36.Api.DTOs;
+using POS36.Api.Models;
+using Microsoft.AspNetCore.SignalR;
+using POS36.Api.Hubs;
+
+namespace POS36.Api.Controllers
+{
+    [Route("api/[controller]")]
+    [ApiController]
+    [Authorize]
+    public class HoaDonController : ControllerBase
+    {
+        private readonly AppDbContext _context;
+        private readonly IHubContext<KitchenHub> _hubContext;
+
+        public HoaDonController(AppDbContext context, IHubContext<KitchenHub> hubContext)
+        {
+            _context = context;
+            _hubContext = hubContext;
+        }
+
+        private int GetCuaHangId()
+        {
+            var claim = User.FindFirst("CuaHangId");
+            if (claim == null) throw new UnauthorizedAccessException("Token không hợp lệ");
+            return int.Parse(claim.Value);
+        }
+
+        [HttpPost("goimon")]
+        public async Task<IActionResult> GoiMon(TaoDonHangDto request)
+        {
+            int cuaHangId = GetCuaHangId();
+
+            // Bỏ qua kiểm tra CuaHangId để bàn mới tạo vẫn gọi món được
+            var ban = await _context.Bans.Include(b => b.KhuVuc).FirstOrDefaultAsync(b => b.Id == request.BanId);
+            if (ban == null) return BadRequest("Bàn không tồn tại trong hệ thống!");
+
+            // Chống lỗi Null khi danh sách món trống
+            if (request.DanhSachMon == null || !request.DanhSachMon.Any())
+                return BadRequest("Chưa có món nào được chọn!");
+
+            using var transaction = await _context.Database.BeginTransactionAsync();
+
+            try
+            {
+                var hoaDon = await _context.HoaDons
+                    .FirstOrDefaultAsync(h => h.BanId == request.BanId && h.TrangThai == "Đang phục vụ" && h.CuaHangId == cuaHangId);
+
+                if (hoaDon == null)
+                {
+                    hoaDon = new HoaDon
+                    {
+                        CuaHangId = cuaHangId,
+                        ChiNhanhId = ban.KhuVuc?.ChiNhanhId ?? 0,
+                        BanId = request.BanId,
+                        NgayTao = DateTime.Now,
+                        TrangThai = "Đang phục vụ",
+                        TongTien = 0
+                    };
+                    _context.HoaDons.Add(hoaDon);
+                    await _context.SaveChangesAsync();
+
+                    ban.TrangThai = "Đang phục vụ";
+                }
+
+                decimal tongTienCongThem = 0;
+
+                foreach (var mon in request.DanhSachMon)
+                {
+                    var sanPham = await _context.SanPhams.FindAsync(mon.SanPhamId);
+                    if (sanPham == null || sanPham.CuaHangId != cuaHangId)
+                        throw new Exception($"Sản phẩm {mon.SanPhamId} không tồn tại!");
+
+                    // BUG #6 FIX: Kiểm tra tồn kho trước khi cho gọi món
+                    if (sanPham.TrangThai == false)
+                        throw new Exception($"'{sanPham.TenSanPham}' hiện đã ngừng bán!");
+
+                    var tonKho = await _context.TonKhos
+                        .FirstOrDefaultAsync(t => t.SanPhamId == mon.SanPhamId && t.ChiNhanhId == hoaDon.ChiNhanhId);
+
+                    if (tonKho != null && tonKho.SoLuong < mon.SoLuong)
+                        throw new Exception($"'{sanPham.TenSanPham}' chỉ còn {tonKho.SoLuong} trong kho, không đủ để gọi {mon.SoLuong}!");
+
+                    var chiTiet = new ChiTietHoaDon
+                    {
+                        HoaDonId = hoaDon.Id,
+                        SanPhamId = mon.SanPhamId,
+                        SoLuong = mon.SoLuong,
+                        DonGia = sanPham.GiaBan,
+                        GhiChu = mon.GhiChu ?? "",
+                        TrangThaiMon = "Chờ chế biến"
+                    };
+
+                    _context.ChiTietHoaDons.Add(chiTiet);
+                    tongTienCongThem += (chiTiet.SoLuong * chiTiet.DonGia);
+                }
+
+                hoaDon.TongTien += tongTienCongThem;
+
+                await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
+
+                if (_hubContext != null)
+                {
+                    await _hubContext.Clients.All.SendAsync("CoDonHangMoi", new
+                    {
+                        banId = request.BanId,
+                        tenBan = ban.TenBan,
+                        hoaDonId = hoaDon.Id,
+                        thoiGian = DateTime.Now.ToString("HH:mm:ss")
+                    });
+                }
+
+                return Ok(new { message = "Gọi món thành công! Đã gửi xuống bếp.", hoaDonId = hoaDon.Id });
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                return StatusCode(500, $"Lỗi hệ thống: {ex.Message}");
+            }
+        }
+
+        // ==========================================
+        // 2. LẤY CHI TIẾT HÓA ĐƠN CỦA 1 BÀN (DÀNH CHO ORDER & THU NGÂN)
+        // ==========================================
+        [HttpGet("ban/{banId}")]
+        public async Task<IActionResult> GetHoaDonBan(int banId)
+        {
+            int cuaHangId = GetCuaHangId();
+
+            var hoaDon = await _context.HoaDons
+                .Include(h => h.ChiTietHoaDons!)
+                .ThenInclude(ct => ct.SanPham)
+                .FirstOrDefaultAsync(h => h.BanId == banId && h.TrangThai == "Đang phục vụ" && h.CuaHangId == cuaHangId);
+
+            if (hoaDon == null) return NotFound("Bàn này chưa có hóa đơn mở!");
+
+            var result = new
+            {
+                HoaDonId = hoaDon.Id,
+                BanId = hoaDon.BanId,
+                ThoiGianNgoiNghut = (int)(DateTime.Now - hoaDon.NgayTao).TotalMinutes,
+                TongTien = hoaDon.TongTien,
+                DanhSachMon = hoaDon.ChiTietHoaDons!.Select(ct => new
+                {
+                    ChiTietId = ct.Id,
+                    TenSanPham = ct.SanPham?.TenSanPham,
+                    SoLuong = ct.SoLuong,
+                    DonGia = ct.DonGia,
+                    ThanhTien = ct.SoLuong * ct.DonGia,
+                    TrangThaiMon = ct.TrangThaiMon,
+                    GhiChu = ct.GhiChu
+                }).ToList()
+            };
+
+            return Ok(result);
+        }
+
+        // ==========================================
+        // 3. CHUYỂN BÀN
+        // ==========================================
+        [HttpPost("chuyenban")]
+        public async Task<IActionResult> ChuyenBan(ChuyenBanDto request)
+        {
+            int cuaHangId = GetCuaHangId();
+
+            var tuBan = await _context.Bans.FirstOrDefaultAsync(b => b.Id == request.TuBanId && b.CuaHangId == cuaHangId);
+            var denBan = await _context.Bans.FirstOrDefaultAsync(b => b.Id == request.DenBanId && b.CuaHangId == cuaHangId);
+
+            if (tuBan == null || denBan == null) return BadRequest("Bàn không tồn tại.");
+            if (tuBan.TrangThai != "Đang phục vụ") return BadRequest("Bàn chuyển đi chưa có khách.");
+            if (denBan.TrangThai == "Đang phục vụ") return BadRequest("Bàn chuyển đến đã có khách, vui lòng sử dụng chức năng Ghép Bàn.");
+
+            using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                var hoaDon = await _context.HoaDons.FirstOrDefaultAsync(h => h.BanId == request.TuBanId && h.TrangThai == "Đang phục vụ" && h.CuaHangId == cuaHangId);
+                if (hoaDon == null) return BadRequest("Không tìm thấy hóa đơn của bàn chuyển đi.");
+
+                hoaDon.BanId = request.DenBanId;
+
+                tuBan.TrangThai = "Trống";
+                denBan.TrangThai = "Đang phục vụ";
+
+                await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
+
+                return Ok(new { message = $"Đã chuyển bàn thành công sang {denBan.TenBan}!" });
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                return StatusCode(500, $"Lỗi hệ thống: {ex.Message}");
+            }
+        }
+
+        // ==========================================
+        // 4. GHÉP BÀN
+        // ==========================================
+        [HttpPost("ghepban")]
+        public async Task<IActionResult> GhepBan(GhepBanDto request)
+        {
+            int cuaHangId = GetCuaHangId();
+
+            var tuBan = await _context.Bans.FirstOrDefaultAsync(b => b.Id == request.TuBanId && b.CuaHangId == cuaHangId);
+            var denBan = await _context.Bans.FirstOrDefaultAsync(b => b.Id == request.DenBanId && b.CuaHangId == cuaHangId);
+
+            if (tuBan == null || denBan == null) return BadRequest("Bàn không tồn tại.");
+            if (tuBan.TrangThai != "Đang phục vụ" || denBan.TrangThai != "Đang phục vụ")
+                return BadRequest("Cả 2 bàn phải đang có khách để thực hiện ghép.");
+
+            using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                var hoaDonGoc = await _context.HoaDons.Include(h => h.ChiTietHoaDons)
+                    .FirstOrDefaultAsync(h => h.BanId == request.TuBanId && h.TrangThai == "Đang phục vụ" && h.CuaHangId == cuaHangId);
+
+                var hoaDonDich = await _context.HoaDons.Include(h => h.ChiTietHoaDons)
+                    .FirstOrDefaultAsync(h => h.BanId == request.DenBanId && h.TrangThai == "Đang phục vụ" && h.CuaHangId == cuaHangId);
+
+                if (hoaDonGoc == null || hoaDonDich == null) return BadRequest("Không tìm thấy thông tin hóa đơn.");
+
+                foreach (var chiTiet in hoaDonGoc.ChiTietHoaDons)
+                {
+                    chiTiet.HoaDonId = hoaDonDich.Id;
+                }
+
+                hoaDonDich.TongTien += hoaDonGoc.TongTien;
+
+                // BUG #10 FIX: Kế thừa KhachHangId từ bàn gốc nếu bàn đích chưa có khách
+                if (hoaDonDich.KhachHangId == null && hoaDonGoc.KhachHangId != null)
+                {
+                    hoaDonDich.KhachHangId = hoaDonGoc.KhachHangId;
+                }
+
+                hoaDonGoc.TrangThai = "Đã Ghép Bàn";
+                hoaDonGoc.TongTien = 0;
+
+                tuBan.TrangThai = "Trống";
+
+                await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
+
+                return Ok(new { message = $"Đã ghép bàn thành công vào {denBan.TenBan}!" });
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                return StatusCode(500, $"Lỗi hệ thống: {ex.Message}");
+            }
+        }
+
+        // ==========================================
+        // 4b. TÁCH BÀN — Tách một số món sang bàn trống khác
+        // ==========================================
+        [HttpPost("tachban")]
+        public async Task<IActionResult> TachBan(TachBanDto request)
+        {
+            int cuaHangId = GetCuaHangId();
+
+            var tuBan = await _context.Bans.FirstOrDefaultAsync(b => b.Id == request.TuBanId && b.CuaHangId == cuaHangId);
+            var denBan = await _context.Bans.FirstOrDefaultAsync(b => b.Id == request.DenBanId && b.CuaHangId == cuaHangId);
+
+            if (tuBan == null || denBan == null) return BadRequest("Bàn không tồn tại.");
+            if (tuBan.TrangThai != "Đang phục vụ") return BadRequest("Bàn nguồn chưa có khách.");
+            if (denBan.TrangThai == "Đang phục vụ") return BadRequest("Bàn đích đang có khách, vui lòng chọn bàn trống.");
+            if (request.DanhSachChiTietId == null || !request.DanhSachChiTietId.Any())
+                return BadRequest("Chưa chọn món nào để tách.");
+
+            using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                var hoaDonGoc = await _context.HoaDons
+                    .Include(h => h.ChiTietHoaDons)
+                    .FirstOrDefaultAsync(h => h.BanId == request.TuBanId && h.TrangThai == "Đang phục vụ" && h.CuaHangId == cuaHangId);
+
+                if (hoaDonGoc == null) return BadRequest("Không tìm thấy hóa đơn bàn nguồn.");
+
+                // Lấy các chi tiết cần tách
+                var monTach = hoaDonGoc.ChiTietHoaDons
+                    .Where(ct => request.DanhSachChiTietId.Contains(ct.Id))
+                    .ToList();
+
+                if (!monTach.Any()) return BadRequest("Không tìm thấy món cần tách trong hóa đơn.");
+
+                decimal tongTienTach = monTach.Sum(ct => ct.DonGia * ct.SoLuong);
+
+                // Tạo hóa đơn mới cho bàn đích
+                var hoaDonMoi = new HoaDon
+                {
+                    CuaHangId = cuaHangId,
+                    ChiNhanhId = hoaDonGoc.ChiNhanhId,
+                    BanId = request.DenBanId,
+                    NgayTao = DateTime.Now,
+                    TrangThai = "Đang phục vụ",
+                    TongTien = tongTienTach
+                };
+                _context.HoaDons.Add(hoaDonMoi);
+                await _context.SaveChangesAsync(); // Để lấy Id
+
+                // Chuyển các chi tiết sang hóa đơn mới
+                foreach (var ct in monTach)
+                {
+                    ct.HoaDonId = hoaDonMoi.Id;
+                }
+
+                hoaDonGoc.TongTien -= tongTienTach;
+                denBan.TrangThai = "Đang phục vụ";
+
+                // Nếu bàn gốc không còn món nào thì đặt thành trống
+                var conLai = hoaDonGoc.ChiTietHoaDons.Except(monTach).ToList();
+                if (!conLai.Any())
+                {
+                    hoaDonGoc.TrangThai = "Đã hủy";
+                    tuBan.TrangThai = "Trống";
+                }
+
+                await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
+
+                if (_hubContext != null)
+                    await _hubContext.Clients.All.SendAsync("CoDonHangMoi", new { message = "Tách bàn" });
+
+                return Ok(new { message = $"Đã tách bàn thành công sang {denBan.TenBan}!" });
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                return StatusCode(500, $"Lỗi hệ thống: {ex.Message}");
+            }
+        }
+
+
+        // ==========================================
+        // 5. THANH TOÁN KẾT HỢP TRỪ KHO & TẠO PHIẾU THU SỔ QUỸ
+        // ==========================================
+        [HttpPost("thanhtoan/{banId}")]
+        public async Task<IActionResult> ThanhToan(int banId, [FromQuery] string phuongThuc = "Tiền mặt", [FromQuery] int? khachHangId = null, [FromQuery] int diemSuDung = 0)
+        {
+            int cuaHangId = GetCuaHangId();
+            using var transaction = await _context.Database.BeginTransactionAsync();
+
+            try
+            {
+                var hoaDon = await _context.HoaDons
+                    .Include(h => h.ChiTietHoaDons)
+                    .Include(h => h.Ban)
+                    .FirstOrDefaultAsync(h => h.BanId == banId && h.TrangThai == "Đang phục vụ" && h.CuaHangId == cuaHangId);
+
+                if (hoaDon == null) return BadRequest("Không tìm thấy hóa đơn đang phục vụ của bàn này!");
+
+                // CẬP NHẬT TRẠNG THÁI & PHƯƠNG THỨC TRƯỚC KHI GỌI SAVECHANGES
+                hoaDon.TrangThai = "Đã thanh toán";
+                hoaDon.NgayThanhToan = DateTime.Now;
+                hoaDon.PhuongThucThanhToan = phuongThuc;
+
+                if (hoaDon.Ban != null)
+                {
+                    hoaDon.Ban.TrangThai = "Trống";
+                }
+
+                if (hoaDon.ChiTietHoaDons != null)
+                {
+                    foreach (var chiTiet in hoaDon.ChiTietHoaDons)
+                    {
+                        var tonKho = await _context.TonKhos.FirstOrDefaultAsync(t => t.SanPhamId == chiTiet.SanPhamId && t.ChiNhanhId == hoaDon.ChiNhanhId);
+                        if (tonKho != null) { tonKho.SoLuong -= chiTiet.SoLuong; }
+                        else
+                        {
+                            _context.TonKhos.Add(new TonKho
+                            {
+                                SanPhamId = chiTiet.SanPhamId,
+                                ChiNhanhId = hoaDon.ChiNhanhId,
+                                SoLuong = -chiTiet.SoLuong
+                            });
+                        }
+                    }
+                }
+
+                // Mặc định tên khách trên phiếu thu
+                string tenKhachHang = "Khách hàng lẻ";
+                int diemCong = 0;
+                decimal tienGiam = 0;
+
+                // ============ XỬ LÝ KHÁCH HÀNG, TIÊU ĐIỂM & TÍCH ĐIỂM ============
+                if (khachHangId.HasValue)
+                {
+                    var khachHang = await _context.KhachHangs
+                        .FirstOrDefaultAsync(k => k.Id == khachHangId.Value && k.CuaHangId == cuaHangId);
+
+                    if (khachHang != null)
+                    {
+                        hoaDon.KhachHangId = khachHang.Id;
+                        tenKhachHang = khachHang.TenKhachHang;
+
+                        // BƯỚC 1: XỬ LÝ TIÊU ĐIỂM (trước khi tính tích điểm)
+                        if (diemSuDung > 0)
+                        {
+                            if (diemSuDung > khachHang.DiemHienTai)
+                                return BadRequest(new { message = $"Khách chỉ có {khachHang.DiemHienTai} điểm, không đủ để sử dụng {diemSuDung} điểm!" });
+
+                            tienGiam = diemSuDung * 1000m; // 1 điểm = 1.000₫
+                            if (tienGiam > hoaDon.TongTien) tienGiam = hoaDon.TongTien;
+
+                            khachHang.DiemHienTai -= diemSuDung; // Trừ điểm hiện tại
+                            // TongDiemTichLuy không giảm (lịch sử tích lũy giữ nguyên)
+                            hoaDon.TongTien -= tienGiam;
+                            if (hoaDon.TongTien < 0) hoaDon.TongTien = 0;
+                        }
+
+                        // BƯỚC 2: TÍCH ĐIỂM từ số tiền thực tế thanh toán (sau khi đã giảm)
+                        // Tỷ lệ: 1 điểm = 20.000₫
+                        diemCong = (int)(hoaDon.TongTien / 20000);
+                        khachHang.TongDiemTichLuy += diemCong; // Chỉ tăng, không bao giờ giảm
+                        khachHang.DiemHienTai += diemCong;     // Tăng bởi giao dịch mới
+                    }
+                }
+
+                var phieuThu = new PhieuThuChi
+                {
+                    CuaHangId = hoaDon.CuaHangId,
+                    ChiNhanhId = hoaDon.ChiNhanhId,
+                    MaChungTu = $"PT{DateTime.Now:ddMMyy}-{new Random().Next(1000, 9999)}",
+                    LoaiPhieu = "Thu",
+                    PhuongThuc = phuongThuc,
+                    NguoiNopNhan = tenKhachHang,
+                    HangMuc = "Thu tiền bán hàng",
+                    LyDo = tienGiam > 0
+                        ? $"Thanh toán hóa đơn cho {hoaDon.Ban?.TenBan ?? "Bàn ảo"} (Dùng {diemSuDung} điểm, giảm {tienGiam:N0}đ)"
+                        : $"Thanh toán hóa đơn cho {hoaDon.Ban?.TenBan ?? "Bàn ảo"}",
+                    GiaTri = (double)hoaDon.TongTien, // Số tiền thực thu sau giảm
+                    NgayGiaoDich = DateTime.Now,
+                    NguoiTao = User.FindFirst("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name")?.Value ?? "Thu ngân"
+                };
+                _context.PhieuThuChis.Add(phieuThu);
+
+                // LƯU DB
+                await _context.SaveChangesAsync();
+                await transaction.CommitAsync();
+
+                // Kích hoạt fetchTables bên Vue tải lại màu sắc của Bàn
+                if (_hubContext != null)
+                {
+                    await _hubContext.Clients.All.SendAsync("CoDonHangMoi", new { message = "Đã thanh toán" });
+                }
+
+                return Ok(new { message = "Thanh toán thành công!", diemCong, tienGiam });
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                return StatusCode(500, "Lỗi khi thanh toán: " + ex.Message);
+            }
+        }
+
+        // ==========================================
+        // 6. LẤY MÓN CHỜ CHẾ BIẾN (CHO MÀN HÌNH BẾP)
+        // ==========================================
+        [HttpGet("bep/danh-sach")]
+        public async Task<IActionResult> GetMonChoBep([FromQuery] int chiNhanhId)
+        {
+            try
+            {
+                int cuaHangId = GetCuaHangId();
+
+                var rawItems = await _context.ChiTietHoaDons
+                    .Where(c => c.HoaDon != null
+                                && c.HoaDon.ChiNhanhId == chiNhanhId
+                                && c.HoaDon.CuaHangId == cuaHangId
+                                && (c.HoaDon.TrangThai == "Đang phục vụ" || c.HoaDon.TrangThai == "Đã thanh toán")
+                                && c.TrangThaiMon == "Chờ chế biến")
+                    .Select(c => new
+                    {
+                        ChiTietId = c.Id,
+                        BanId = c.HoaDon!.BanId,
+                        TenBan = c.HoaDon.Ban != null ? c.HoaDon.Ban.TenBan : "Mang về",
+                        TenMon = c.SanPham != null ? c.SanPham.TenSanPham : "Món đã bị xóa",
+                        SoLuong = c.SoLuong,
+                        GhiChu = c.GhiChu,
+                        NgayTao = c.HoaDon.NgayTao
+                    })
+                    .ToListAsync();
+
+                var items = rawItems.Select(c => new
+                {
+                    c.ChiTietId,
+                    c.BanId,
+                    c.TenBan,
+                    c.TenMon,
+                    c.SoLuong,
+                    c.GhiChu,
+                    ThoiGianCho = (int)(DateTime.Now - c.NgayTao).TotalMinutes
+                })
+                .OrderByDescending(c => c.ThoiGianCho)
+                .ToList();
+
+                return Ok(items);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, "Lỗi server: " + ex.Message);
+            }
+        }
+
+        // ==========================================
+        // 7. BẾP XÁC NHẬN ĐÃ LÀM XONG
+        // ==========================================
+        [HttpPut("bep/xong/{chiTietId}")]
+        public async Task<IActionResult> MonDaXong(int chiTietId)
+        {
+            var chiTiet = await _context.ChiTietHoaDons.Include(c => c.HoaDon).ThenInclude(h => h.Ban).FirstOrDefaultAsync(c => c.Id == chiTietId);
+            if (chiTiet == null) return NotFound();
+
+            chiTiet.TrangThaiMon = "Đã Xong";
+            await _context.SaveChangesAsync();
+
+            await _hubContext.Clients.All.SendAsync("MonAnDaXong", new
+            {
+                banId = chiTiet.HoaDon!.BanId,
+                tenBan = chiTiet.HoaDon.Ban!.TenBan,
+                tenMon = chiTiet.SoLuong + "x Đã xong"
+            });
+
+            return Ok();
+        }
+
+        // ==========================================
+        // 8. LẤY DANH SÁCH ĐƠN HÀNG (CHO ADMIN) - ĐÃ NÂNG CẤP
+        // ==========================================
+        [HttpGet("danh-sach-admin")]
+        public async Task<IActionResult> GetDanhSachAdmin([FromQuery] int chiNhanhId, [FromQuery] string? search, [FromQuery] string? status, [FromQuery] string? startDate, [FromQuery] string? endDate)
+        {
+            try
+            {
+                int cuaHangId = GetCuaHangId();
+                var query = _context.HoaDons
+                    .Include(h => h.Ban)
+                    .Include(h => h.ChiTietHoaDons!)
+                    .ThenInclude(c => c.SanPham)
+                    .Where(h => h.CuaHangId == cuaHangId);
+
+                if (chiNhanhId > 0) query = query.Where(h => h.ChiNhanhId == chiNhanhId);
+
+                if (!string.IsNullOrEmpty(status)) query = query.Where(h => h.TrangThai == status);
+
+                if (!string.IsNullOrEmpty(startDate) && DateTime.TryParse(startDate, out var start))
+                    query = query.Where(h => h.NgayTao >= start.Date);
+                if (!string.IsNullOrEmpty(endDate) && DateTime.TryParse(endDate, out var end))
+                    query = query.Where(h => h.NgayTao <= end.Date.AddDays(1).AddTicks(-1));
+
+                var list = await query
+                    .OrderByDescending(h => h.NgayTao)
+                    .Select(h => new
+                    {
+                        Id = h.Id,
+                        MaChungTu = $"HD{h.NgayTao:ddMMyy}-{h.Id:D4}",
+                        TenBan = h.Ban != null ? h.Ban.TenBan : "Mang về",
+                        KhachHang = "Khách lẻ",
+                        NgayBan = h.NgayTao,
+                        TongCong = h.TongTien,
+                        TongThanhToan = h.TongTien,
+                        TrangThai = h.TrangThai,
+                        ChiTiets = h.ChiTietHoaDons!.Select(ct => new
+                        {
+                            TenSanPham = ct.SanPham != null ? ct.SanPham.TenSanPham : "SP đã xóa",
+                            SoLuong = ct.SoLuong,
+                            DonGia = ct.DonGia,
+                            ThanhTien = ct.SoLuong * ct.DonGia
+                        }).ToList()
+                    })
+                    .ToListAsync();
+
+                if (!string.IsNullOrEmpty(search))
+                {
+                    search = search.ToLower();
+                    list = list.Where(x => x.MaChungTu.ToLower().Contains(search)).ToList();
+                }
+
+                return Ok(list);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, "Lỗi server: " + ex.Message);
+            }
+        }
+
+        public class HuyMonDto
+        {
+            public int ChiTietId { get; set; }
+            public int SoLuongHuy { get; set; }
+            public string LyDo { get; set; } = string.Empty;
+        }
+
+        // ==========================================
+        // 9. HỦY MÓN / TRẢ ĐỒ
+        // ==========================================
+        [HttpPost("huymon")]
+        public async Task<IActionResult> HuyMon([FromBody] HuyMonDto request)
+        {
+            using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                var chiTiet = await _context.ChiTietHoaDons
+                    .Include(c => c.HoaDon)
+                    .ThenInclude(h => h.Ban)
+                    .FirstOrDefaultAsync(c => c.Id == request.ChiTietId);
+
+                if (chiTiet == null) return BadRequest("Không tìm thấy món ăn này trong hóa đơn!");
+
+                var hoaDon = chiTiet.HoaDon;
+
+                decimal tienBiTru = chiTiet.DonGia * request.SoLuongHuy;
+                hoaDon!.TongTien -= tienBiTru;
+
+                if (request.SoLuongHuy >= chiTiet.SoLuong)
+                {
+                    _context.ChiTietHoaDons.Remove(chiTiet);
+                    await _context.SaveChangesAsync();
+
+                    bool conMonNaoKhong = await _context.ChiTietHoaDons.AnyAsync(c => c.HoaDonId == hoaDon.Id);
+
+                    if (!conMonNaoKhong)
+                    {
+                        hoaDon.TrangThai = "Đã hủy";
+                        if (hoaDon.Ban != null)
+                        {
+                            hoaDon.Ban.TrangThai = "Trống";
+                        }
+                        await _context.SaveChangesAsync();
+                    }
+                }
+                else
+                {
+                    chiTiet.SoLuong -= request.SoLuongHuy;
+                    await _context.SaveChangesAsync();
+                }
+
+                await transaction.CommitAsync();
+
+                // Phát sự kiện SignalR để tất cả màn hình cập nhật realtime
+                if (_hubContext != null)
+                {
+                    await _hubContext.Clients.All.SendAsync("CoDonHangMoi", new { message = "Hủy món" });
+                }
+
+                return Ok(new { message = "Hủy món thành công!" });
+            }
+            catch (Exception ex)
+            {
+                await transaction.RollbackAsync();
+                return StatusCode(500, "Lỗi hệ thống: " + ex.Message);
+            }
+        }
+    }
+}
